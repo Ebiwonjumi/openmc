@@ -23,7 +23,7 @@ from ._xml import get_elem_list, get_text
 
 _FILTER_TYPES = (
     'universe', 'material', 'cell', 'cellborn', 'surface', 'mesh', 'energy',
-    'energyout', 'mu', 'musurface', 'polar', 'azimuthal', 'distribcell',
+    'energyborn', 'energyout', 'mu', 'musurface', 'polar', 'azimuthal', 'distribcell',
     'delayedgroup', 'energyfunction', 'cellfrom', 'materialfrom', 'legendre',
     'spatiallegendre', 'sphericalharmonics', 'zernike', 'zernikeradial', 'particle',
     'particleproduction', 'cellinstance', 'collision', 'time', 'parentnuclide',
@@ -1779,6 +1779,29 @@ class EnergyFilter(RealFilter):
         cv.check_value('group_structure', group_structure,
                        openmc.mgxs.GROUP_STRUCTURES.keys())
         return cls(openmc.mgxs.GROUP_STRUCTURES[group_structure.upper()])
+
+
+class EnergyBornFilter(EnergyFilter):
+    """Bins tally events based on the incident particle's birth energy.
+
+    Parameters
+    ----------
+    values : Iterable of float
+        A list of monotonically increasing energy bin boundaries in [eV]
+    filter_id : int
+        Unique identifier for the filter
+
+    Attributes
+    ----------
+    values : numpy.ndarray
+        An array of values representing energy bin boundaries in [eV]
+    id : int
+        Unique identifier for the filter
+    num_bins : int
+        The number of filter bins
+
+    """
+    pass
 
 
 class EnergyoutFilter(EnergyFilter):

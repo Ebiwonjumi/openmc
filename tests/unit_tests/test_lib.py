@@ -22,7 +22,7 @@ def pincell_model():
 
     # Add a tally
     filter1 = openmc.MaterialFilter(pincell.materials)
-    filter2 = openmc.EnergyFilter([0.0, 1.0, 1.0e3, 20.0e6])
+    filter2 = openmc.EnergyBornFilter([0.0, 1.0, 1.0e3, 20.0e6])
     mat_tally = openmc.Tally()
     mat_tally.filters = [filter1, filter2]
     mat_tally.nuclides = ['U235', 'U238']
@@ -421,7 +421,7 @@ def test_tally(lib_init):
     assert t.type == 'volume'
     assert len(t.filters) == 2
     assert isinstance(t.filters[0], openmc.lib.MaterialFilter)
-    assert isinstance(t.filters[1], openmc.lib.EnergyFilter)
+    assert isinstance(t.filters[1], openmc.lib.EnergyBornFilter)
 
     # Create new filter and replace existing
     with pytest.raises(exc.AllocationError):

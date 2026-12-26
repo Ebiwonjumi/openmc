@@ -56,6 +56,7 @@ struct SourceSite {
   double wgt_ww_born {-1.0};
   int64_t n_split {0};
   int n_collision {0};
+  double E_born {0.0};
 };
 
 struct CollisionTrackSite {
@@ -533,6 +534,7 @@ private:
   int n_delayed_bank_[MAX_DELAYED_GROUPS];
 
   int cell_born_ {-1};
+  double E_born_;
 
   // Iterated Fission Probability
   double lifetime_ {0.0}; //!< neutron lifetime [s]
@@ -690,6 +692,10 @@ public:
   // Index of cell particle is born in
   int& cell_born() { return cell_born_; }
   const int& cell_born() const { return cell_born_; }
+
+  // Energy particle is born with
+  double& E_born() { return E_born_; }              // for EnergyBorn filter
+  const double& E_born() const { return E_born_; }
 
   // Total number of collisions suffered by particle
   int& n_collision() { return n_collision_; }

@@ -19,7 +19,7 @@ from .mesh import _get_mesh
 __all__ = [
     'Filter', 'AzimuthalFilter', 'CellFilter', 'CellbornFilter', 'CellfromFilter',
     'CellInstanceFilter', 'CollisionFilter', 'DistribcellFilter', 'DelayedGroupFilter',
-    'EnergyFilter', 'EnergyoutFilter', 'EnergyFunctionFilter', 'LegendreFilter',
+    'EnergyFilter', 'EnergyBornFilter', 'EnergyoutFilter', 'EnergyFunctionFilter', 'LegendreFilter',
     'MaterialFilter', 'MaterialFromFilter', 'MeshFilter', 'MeshBornFilter',
     'MeshMaterialFilter', 'MeshSurfaceFilter', 'MuFilter', 'MuSurfaceFilter',
     'ParentNuclideFilter', 'ParticleFilter', 'ParticleProductionFilter', 'PolarFilter',
@@ -236,6 +236,10 @@ class CollisionFilter(Filter):
 
 class EnergyoutFilter(EnergyFilter):
     filter_type = 'energyout'
+
+
+class EnergyBornFilter(EnergyFilter):
+    filter_type = 'energyborn'
 
 
 class AzimuthalFilter(Filter):
@@ -717,6 +721,7 @@ _FILTER_TYPE_MAP = {
     'delayedgroup': DelayedGroupFilter,
     'distribcell': DistribcellFilter,
     'energy': EnergyFilter,
+    'energyborn': EnergyBornFilter,
     'energyout': EnergyoutFilter,
     'energyfunction': EnergyFunctionFilter,
     'legendre': LegendreFilter,
