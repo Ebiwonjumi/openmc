@@ -107,71 +107,9 @@ bool Particle::create_secondary(
   bank.time = time();
   bank_second_E() += bank.E;
   
-  // sensitivity of neutron (or photon response in coupled run) to neutron data
-  if (type.transport_index() == 0) {        
-    
-    if (this->type().is_neutron()) {                             
-      // contribution of collision that birth this neutron to collision 
-      // sensitivity done later when score_col_sens() is called.
-      // then we'll update the cumulative_sensitivities() for secondaries
-      // score_collision_sensitivity(*this);        
+  // The secondary inherits its parent's sensitivity operators
+  bank_sensitivities(*this, bank);
 
-      // analog secondary neutron inherit transport/collision operator of parent neutron.    
-      ParticleData::thread_penalty_bank.push_back(this->cumulative_sensitivities());
-      bank.penalty_id = ParticleData::thread_penalty_bank.size() - 1; 
-      this->add_produced_neutron_id(bank.penalty_id);
-    }
-  }
-  
-  // sensitivity of photon response to neutron data
-  // if (type.transport_index() == 1 || type.transport_index() == 2 || type.transport_index() == 3) {        
-  //   
-  //   if (this->type().is_neutron()) {      
-  //           
-  //     // implicit secondary photon inherit transport/collision operator of parent neutron.    
-  //     ParticleData::thread_penalty_bank.push_back(this->cumulative_sensitivities());
-  //     bank.penalty_id = ParticleData::thread_penalty_bank.size() - 1;      
-  //           
-  //     // contribution of birthed photon to production sensitivity
-  //     score_pprod_sensitivity(*this);
-  //     ParticleData::thread_direct_bank.push_back(this->pprod_sens());
-  //     bank.direct_id = ParticleData::thread_direct_bank.size() - 1;      
-  //     
-  //   } else {      
-  //         
-  //     if (this->last_penalty_id() != -1) {
-  //         
-  //       // secondary photon/electron/positron inherit transport operator which secondary 
-  //       // photon inherit from parent neutron.
-  //       bank.penalty_id = this->last_penalty_id();
-  //       bank.direct_id = this->last_direct_id();          
-  //     }
-  //   }
-  // }
-  
-  // sensitivity of photon response to photon data
-  if (!this->type().is_neutron()) { 
-    if (type.transport_index() == 1 || type.transport_index() == 2 || type.transport_index() == 3) {        
-      
-      if (this->type().is_photon()) {      
-              
-        // analog secondary photon/electron/positron inherit transport/collision operator of parent photon.    
-        ParticleData::thread_penalty_bank.push_back(this->reaction_sens());
-        bank.penalty_id = ParticleData::thread_penalty_bank.size() - 1;  
-        this->add_produced_photon_id(bank.penalty_id);      
-        
-      } else {      
-            
-        if (this->last_penalty_id() != -1) {
-            
-          // secondary photon/electron/positron inherit transport operator which secondary 
-          // photon/electron/positron inherit from parent electron/positron.
-          bank.penalty_id = this->last_penalty_id();          
-        }
-      }
-    }
-  }
-  
   return true;
 }
 
@@ -192,6 +130,9 @@ void Particle::split(double wgt)
     int surf_id = model::surfaces[surface_index()]->id_;
     bank.surf_id = (surface() > 0) ? surf_id : -surf_id;
   }
+
+  // Both halves of a split particle carry the same sensitivity operators
+  bank_sensitivities(*this, bank);
 }
 
 void Particle::from_source(const SourceSite* src)
@@ -206,7 +147,6 @@ void Particle::from_source(const SourceSite* src)
   zero_flux_derivs();
   
   initialize_cumulative_sensitivities();  
-  initialize_reaction_sens();  
   lifetime() = 0.0;
 #ifdef OPENMC_DAGMC_ENABLED
   history().reset();
@@ -244,51 +184,12 @@ void Particle::from_source(const SourceSite* src)
     surface() = (src->surf_id > 0) ? index_plus_one : -index_plus_one;
   }
   
-  if (type().pdg_number() == PDG_NEUTRON && settings::photon_transport) {    
-    initialize_pprod_sens();    
+  // Pick up the sensitivity operators inherited from the parent particle
+  last_penalty_id() = src->penalty_id;
+  if (src->penalty_id >= 0 && !model::tally_sens.empty()) {
+    cumulative_sensitivities() =
+      ParticleData::thread_penalty_bank[src->penalty_id];
   }
-  
-  // sensitivity of photon response to neutron data
-  // if (type().pdg_number() == PDG_PHOTON || 
-  //   type().pdg_number() == PDG_ELECTRON || type().pdg_number() == PDG_POSITRON) {
-  //   initialize_inherit_sens();
-  //   initialize_direct_sens(); 
-  //   
-  //   // retrieve sensitivity information of birthed photon/electron/positron
-  //   if (src->penalty_id >= 0) {    
-  //     this->inherit_sens() = ParticleData::thread_penalty_bank[src->penalty_id];
-  //     this->set_last_penalty_id(src->penalty_id);
-  //   }
-  //   if (src->direct_id >= 0) {    
-  //     this->direct_sens() = ParticleData::thread_direct_bank[src->direct_id];
-  //     this->set_last_direct_id(src->direct_id);
-  //   }   
-  // }
-  
-  // analog production of secondary particles
-  // sensitivity of neutron (or photon response in coupled run) to neutron data
-  if (type().pdg_number() == PDG_NEUTRON) {
-    // cumulative sensitivities already initialized
-    
-    // retrieve sensitivity information of birthed secondary neutron
-    if (src->penalty_id >= 0) {    
-      this->cumulative_sensitivities() = ParticleData::thread_penalty_bank[src->penalty_id];
-      this->set_last_penalty_id(src->penalty_id);
-    }      
-  }
-  
-  // sensitivity of photon/electron/positron response to photon data
-  if (type().pdg_number() == PDG_PHOTON || 
-    type().pdg_number() == PDG_ELECTRON || type().pdg_number() == PDG_POSITRON) {
-    // reaction_sens already initialized
-    
-    // retrieve sensitivity information of analog secondary photon/electron/positron
-    if (src->penalty_id >= 0) {    
-      this->reaction_sens() = ParticleData::thread_penalty_bank[src->penalty_id];
-      this->set_last_penalty_id(src->penalty_id);
-    }      
-  }
-  
 }
 
 void Particle::event_calculate_xs()
@@ -393,6 +294,14 @@ void Particle::event_advance()
   this->time() += dt;
   this->lifetime() += dt;
 
+  // A track-length tally scores uniformly along this segment, so on average its
+  // score is made halfway through. Apply half of the segment to the sensitivity
+  // operators before those tallies are scored and the other half afterwards.
+  const bool score_sens =
+    !model::active_tallies.empty() && !model::tally_sens.empty();
+  if (score_sens)
+    score_track_sensitivity(*this, 0.5 * distance);
+
   // Score timed track-length tallies
   if (!model::active_timed_tracklength_tallies.empty()) {
     score_timed_tracklength_tally(*this, distance);
@@ -411,8 +320,10 @@ void Particle::event_advance()
   // Score flux derivative accumulators for differential tallies.
   if (!model::active_tallies.empty()) {
     score_track_derivative(*this, distance);
-    score_track_sensitivity(*this, distance); // Score cumulative sensitivity for sensitivity tallies.
   }
+
+  if (score_sens)
+    score_track_sensitivity(*this, 0.5 * distance);
 
   // Set particle weight to zero if it hit the time boundary
   if (distance == distance_cutoff) {
@@ -499,6 +410,9 @@ void Particle::event_collide()
   // Clear surface component
   surface() = SURFACE_NONE;
 
+  // Only particles banked during this collision get its sensitivity update
+  sens_children().clear();
+
   if (settings::run_CE) {
     collision(*this);
   } else {
@@ -510,11 +424,14 @@ void Particle::event_collide()
     collision_track_record(*this);
   }
   
+  // Find which perturbations this collision contributes to. The contribution is
+  // added to the operators only after the tallies have been scored.
+  find_collision_sensitivity(*this);
+
   // Score collision estimator tallies -- this is done after a collision
   // has occurred rather than before because we need information on the
   // outgoing energy for any tallies with an outgoing energy filter
   if (!model::active_collision_tallies.empty())
-    // if (!type().is_neutron()) score_collision_sensitivity(*this); // Case B for photon heating sensitivity to photon data
     score_collision_tally(*this);
   if (!model::active_analog_tallies.empty()) {
     if (settings::run_CE) {
@@ -566,7 +483,6 @@ void Particle::event_collide()
   // Score flux derivative accumulators for differential tallies.
   if (!model::active_tallies.empty()) {
     score_collision_derivative(*this);
-    //if (type().is_neutron()) // Case A (default)
     score_collision_sensitivity(*this);  // Score cumulative sensitivity for sensitivity tallies.      
   }
   

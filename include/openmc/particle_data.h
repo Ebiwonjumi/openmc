@@ -554,17 +554,19 @@ private:
 
   vector<double> flux_derivs_;
   
-  std::vector<std::vector<double>> cumulative_sensitivities_;  // for sensitivities for this particle  
-  std::vector<std::vector<double>> pprod_sens_;
-  std::vector<std::vector<double>> inherit_sens_;
-  std::vector<std::vector<double>> direct_sens_;
-  std::vector<std::vector<double>> reaction_sens_;   
-  
-  int last_penalty_id_ = -1;
-  int last_direct_id_ = -1;
-  std::vector<int> produced_photon_ids_;
-  std::vector<int> produced_neutron_ids_;
-  int photon_rx_mt_ {0};
+  // Logarithmic derivatives of this particle's history probability with respect
+  // to each perturbed cross section, d ln(p) / d ln(sigma), one vector (over the
+  // perturbation's energy bins) per entry of model::tally_sens. Every secondary
+  // particle, of any type, starts with a copy of its parent's values.
+  std::vector<std::vector<double>> cumulative_sensitivities_;
+
+  // Energy bin that receives the current collision's own contribution for each
+  // entry of model::tally_sens (C_NONE if the collision does not contribute).
+  std::vector<int> collision_sens_bin_;
+
+  int last_penalty_id_ {-1};      //!< entry this particle inherited from
+  std::vector<int> sens_children_; //!< entries created in the current collision
+  int photon_rx_mt_ {0};           //!< reaction that produced the current photon
 
   vector<FilterMatch> filter_matches_;
 
@@ -743,35 +745,18 @@ public:
   
   // Used in sensitivity analysis
   std::vector<double>& cumulative_sensitivities(int i) { return cumulative_sensitivities_[i]; }
-  const std::vector<double>& cumulative_sensitivities(int i) const { return cumulative_sensitivities_[i]; }  
+  const std::vector<double>& cumulative_sensitivities(int i) const { return cumulative_sensitivities_[i]; }
   std::vector<std::vector<double>>& cumulative_sensitivities() { return cumulative_sensitivities_; }
-  const std::vector<std::vector<double>>& cumulative_sensitivities() const { return cumulative_sensitivities_; }  
-  std::vector<double>& pprod_sens(int i) { return pprod_sens_[i]; }
-  const std::vector<double>& pprod_sens(int i) const { return pprod_sens_[i]; }
-  std::vector<std::vector<double>>& pprod_sens() { return pprod_sens_; }
-  const std::vector<std::vector<double>>& pprod_sens() const { return pprod_sens_; }  
-  std::vector<double>& inherit_sens(int i) { return inherit_sens_[i]; }
-  const std::vector<double>& inherit_sens(int i) const { return inherit_sens_[i]; }
-  std::vector<std::vector<double>>& inherit_sens() { return inherit_sens_; }
-  const std::vector<std::vector<double>>& inherit_sens() const { return inherit_sens_; }
-  std::vector<double>& direct_sens(int i) { return direct_sens_[i]; }
-  const std::vector<double>& direct_sens(int i) const { return direct_sens_[i]; }
-  std::vector<std::vector<double>>& direct_sens() { return direct_sens_; }
-  const std::vector<std::vector<double>>& direct_sens() const { return direct_sens_; }
-  std::vector<double>& reaction_sens(int i) { return reaction_sens_[i]; }
-  const std::vector<double>& reaction_sens(int i) const { return reaction_sens_[i]; }
-  std::vector<std::vector<double>>& reaction_sens() { return reaction_sens_; }
-  const std::vector<std::vector<double>>& reaction_sens() const { return reaction_sens_; }
-  
+  const std::vector<std::vector<double>>& cumulative_sensitivities() const { return cumulative_sensitivities_; }
+  std::vector<int>& collision_sens_bin() { return collision_sens_bin_; }
+  const std::vector<int>& collision_sens_bin() const { return collision_sens_bin_; }
+  int& last_penalty_id() { return last_penalty_id_; }
+  std::vector<int>& sens_children() { return sens_children_; }
+  int& photon_rx_mt() { return photon_rx_mt_; }
+  const int& photon_rx_mt() const { return photon_rx_mt_; }
+
+  // Accumulators waiting to be picked up by banked secondaries of this history
   inline static thread_local std::vector<std::vector<std::vector<double>>> thread_penalty_bank;
-  inline static thread_local std::vector<std::vector<std::vector<double>>> thread_direct_bank;
-  
-  int last_penalty_id() const { return last_penalty_id_; }
-  int last_direct_id() const { return last_direct_id_; }
-  const std::vector<int>& produced_photon_ids() const { return produced_photon_ids_; }
-  const std::vector<int>& produced_neutron_ids() const { return produced_neutron_ids_; }
-  int& photon_rx_mt() { return photon_rx_mt_; }             
-  const int& photon_rx_mt() const { return photon_rx_mt_; }  
 
   int& fission_nuclide() { return fission_nuclide_; }
   const int& fission_nuclide() const { return fission_nuclide_; }
@@ -849,59 +834,6 @@ public:
     flux_derivs_.resize(newSize, 0.0);
   }
     
-  // Resize and initialize sensitivity vectors
-  void resize_init_cumulative_sensitivities(int newSize)
-  {
-    cumulative_sensitivities_.resize(newSize, {0.0});
-    // reaction_sens_.resize(newSize, {0.0});
-  }
-  
-  void resize_init_cumulative_sensitivities_vec(int indx, int newSize)
-  {
-    cumulative_sensitivities_[indx].resize(newSize, 0.0);
-    // reaction_sens_[indx].resize(newSize, 0.0);
-  }
-  
-  void resize_init_pprod_sens(int newSize)
-  {
-    pprod_sens_.resize(newSize, {0.0});
-  }
-  
-  void resize_init_pprod_sens_vec(int indx, int newSize)
-  {
-    pprod_sens_[indx].resize(newSize, 0.0);
-  }
-  
-  void resize_init_inherit_sens(int newSize)
-  {
-    inherit_sens_.resize(newSize, {0.0});
-  }
-  
-  void resize_init_inherit_sens_vec(int indx, int newSize)
-  {
-    inherit_sens_[indx].resize(newSize, 0.0);
-  }
-  
-  void resize_init_direct_sens(int newSize)
-  {
-    direct_sens_.resize(newSize, {0.0});
-  }
-  
-  void resize_init_direct_sens_vec(int indx, int newSize)
-  {
-    direct_sens_[indx].resize(newSize, 0.0);
-  }
-  
-  void resize_init_reaction_sens(int newSize)
-  {
-    reaction_sens_.resize(newSize, {0.0});
-  }
-  
-  void resize_init_reaction_sens_vec(int indx, int newSize)
-  {
-    reaction_sens_[indx].resize(newSize, 0.0);
-  }
-  
   void resize_alloc_filter_matches(int newSize)
   {
     filter_matches_.resize(newSize);
@@ -915,48 +847,10 @@ public:
   
   void initialize_cumulative_sensitivities()
   {
-    for (auto& it : cumulative_sensitivities_){
+    for (auto& it : cumulative_sensitivities_) {
       std::fill(it.begin(), it.end(), 0.0);
     }
-    
-    // for (auto& it : reaction_sens_){
-    //   std::fill(it.begin(), it.end(), 0.0);
-    // }
-  }
-  
-  void initialize_pprod_sens()
-  {
-    for (auto& it : pprod_sens_){
-      std::fill(it.begin(), it.end(), 0.0);
-    }
-  }
-  
-  void initialize_inherit_sens()
-  {
-    for (auto& it : inherit_sens_){
-      std::fill(it.begin(), it.end(), 0.0);
-    }
-  }
-  
-  void initialize_direct_sens()
-  {
-    for (auto& it : direct_sens_){
-      std::fill(it.begin(), it.end(), 0.0);
-    }
-  }
-  
-  void set_last_penalty_id(int id) { last_penalty_id_ = id; }
-  void set_last_direct_id(int id) { last_direct_id_ = id; }
-  void add_produced_photon_id(int id) { produced_photon_ids_.push_back(id); }    
-  void clear_produced_photon_ids() { produced_photon_ids_.clear(); }
-  void add_produced_neutron_id(int id) { produced_neutron_ids_.push_back(id); }    
-  void clear_produced_neutron_ids() { produced_neutron_ids_.clear(); }
-  
-  void initialize_reaction_sens()
-  {
-    for (auto& it : reaction_sens_){
-      std::fill(it.begin(), it.end(), 0.0);
-    }
+    std::fill(collision_sens_bin_.begin(), collision_sens_bin_.end(), C_NONE);
   }
 };
 

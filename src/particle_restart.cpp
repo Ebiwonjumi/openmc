@@ -132,19 +132,12 @@ void run_particle_restart()
   if (p.write_track())
     add_particle_track(p);
 
-  // Every particle starts with no accumulated flux derivative.
+  // Every particle starts with no accumulated flux derivative or sensitivity.
+  initialize_sensitivities(p);
   if (!model::active_tallies.empty()) {
     p.resize_flux_derivs(model::tally_derivs.size());   
     p.zero_flux_derivs();
             
-    p.resize_init_cumulative_sensitivities(model::tally_sens.size());    
-    p.resize_init_pprod_sens(model::tally_sens.size()); 
-    p.resize_init_reaction_sens(model::tally_sens.size());    
-    for (int idx=0; idx< model::tally_sens.size();idx++){
-      p.resize_init_cumulative_sensitivities_vec(idx, model::tally_sens[idx].n_bins_);      
-      p.resize_init_pprod_sens_vec(idx, model::tally_sens[idx].n_bins_);
-      p.resize_init_reaction_sens_vec(idx, model::tally_sens[idx].n_bins_);
-    }    
   }
 
   // Allocate space for tally filter matches

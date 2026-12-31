@@ -2020,7 +2020,7 @@ class Tally(IDManagerMixin):
                 df['d_nuclide'] = self.derivative.nuclide
 
         # Include columns for sensitivity if user requested it
-        if sensitivity and (self.sensitivity is not None):
+        if sensitivity and getattr(self, 'sensitivity', None) is not None:
             df['d_variable'] = self.sensitivity.variable
             if self.sensitivity.nuclide is not None:
                 df['d_nuclide'] = self.sensitivity.nuclide
@@ -3927,15 +3927,24 @@ class Tallies(cv.CheckedList):
 
     def _create_filter_subelements(self, root_element):
         already_written = dict()
+
+        def write(f):
+            if f not in already_written:
+                root_element.append(f.to_xml_element())
+                already_written[f] = f.id
+            elif f.id != already_written[f]:
+                # Set the IDs of identical filters with different
+                # user-defined IDs to the same value
+                f.id = already_written[f]
+
         for tally in self:
             for f in tally.filters:
-                if f not in already_written:
-                    root_element.append(f.to_xml_element())
-                    already_written[f] = f.id
-                elif f.id != already_written[f]:
-                    # Set the IDs of identical filters with different
-                    # user-defined IDs to the same value
-                    f.id = already_written[f]
+                write(f)
+
+        # Energy filters that only supply the grid of a perturbation
+        for sens in self._sensitivities():
+            if sens.energy_filter is not None:
+                write(sens.energy_filter)
 
     def _create_derivative_subelements(self, root_element):
         # Get a list of all derivatives referenced in a tally.
@@ -3950,17 +3959,21 @@ class Tallies(cv.CheckedList):
             root_element.append(d.to_xml_element())
 
 
-    def _create_sensitivity_subelements(self, root_element):
-        # Get a list of all sensitivity referenced in a tally.
-        senss = []
+    def _sensitivities(self):
+        """All sensitivities referenced by a tally or a filter"""
+        senss = {}
         for tally in self:
-            sens = tally.sensitivity
-            if sens is not None and sens not in senss:
-                senss.append(sens)
+            sens = getattr(tally, 'sensitivity', None)
+            if sens is not None:
+                senss[sens.id] = sens
+            for f in tally.filters:
+                if isinstance(f, openmc.SensitivityFilter):
+                    senss.update({s.id: s for s in f.sensitivities})
+        return list(senss.values())
 
-        # Add the sensitivity to the XML tree.
-        for d in senss:
-            root_element.append(d.to_xml_element())
+    def _create_sensitivity_subelements(self, root_element):
+        for sens in self._sensitivities():
+            root_element.append(sens.to_xml_element())
 
     def to_xml_element(self, memo=None):
         """Creates a 'tallies' element to be written to an XML file.
@@ -3971,10 +3984,7 @@ class Tallies(cv.CheckedList):
         self._create_filter_subelements(element)
         self._create_tally_subelements(element)
         self._create_derivative_subelements(element)
-        try:
-            self._create_sensitivity_subelements(element)
-        except:
-            pass
+        self._create_sensitivity_subelements(element)
 
         # Clean the indentation in the file to be user-readable
         clean_indentation(element)
@@ -4028,7 +4038,11 @@ class Tallies(cv.CheckedList):
 
         # Read filter elements
         filters = {}
+        sens_filters = []
         for e in elem.findall('filter'):
+            if get_text(e, 'type') == 'sensitivity':
+                sens_filters.append(e)
+                continue
             filter = Filter.from_xml_element(e, meshes=meshes)
             filters[filter.id] = filter
 
@@ -4041,8 +4055,13 @@ class Tallies(cv.CheckedList):
         # Read sensitivity elements
         senss = {}
         for e in elem.findall('sensitivity'):
-            sens = openmc.Sensitivity.from_xml_element(e)
+            sens = openmc.Sensitivity.from_xml_element(e, filters)
             senss[sens.id] = sens
+
+        # Sensitivity filters refer to sensitivities, so they are read last
+        for e in sens_filters:
+            filter = Filter.from_xml_element(e, sensitivities=senss)
+            filters[filter.id] = filter
         
         # Read tally elements
         tallies = []

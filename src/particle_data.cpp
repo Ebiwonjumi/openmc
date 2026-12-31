@@ -102,15 +102,6 @@ ParticleData::ParticleData()
     flux_derivs_.resize(model::tally_derivs.size());
     zero_flux_derivs();
   
-    // Every particle starts with no accumulated cumulative sensitivity
-    cumulative_sensitivities_.resize(model::tally_sens.size());
-    initialize_cumulative_sensitivities();
-    
-    pprod_sens_.resize(model::tally_sens.size());
-    initialize_pprod_sens(); 
-
-    reaction_sens_.resize(model::tally_sens.size());
-    initialize_reaction_sens();
   }
 
   // Allocate space for tally filter matches

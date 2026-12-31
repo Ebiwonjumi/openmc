@@ -27,7 +27,8 @@ _FILTER_TYPES = (
     'delayedgroup', 'energyfunction', 'cellfrom', 'materialfrom', 'legendre',
     'spatiallegendre', 'sphericalharmonics', 'zernike', 'zernikeradial', 'particle',
     'particleproduction', 'cellinstance', 'collision', 'time', 'importance',
-    'parentnuclide', 'weight', 'meshborn', 'meshsurface', 'meshmaterial', 'reaction'
+    'parentnuclide', 'weight', 'meshborn', 'meshsurface', 'meshmaterial', 'reaction',
+    'sensitivity'
 )
 
 _CURRENT_NAMES = (
@@ -1967,6 +1968,106 @@ class ImportanceFilter(Filter):
         mesh_obj = kwargs['meshes'][mesh_id]
         out = cls(importance, mesh_obj, filter_id=filter_id)
         return out
+
+
+class SensitivityFilter(Filter):
+    """Weights scores by the sensitivity operators of the scoring particle.
+
+    A tally with this filter gives the absolute sensitivity of each of its
+    scores, dR/d(ln sigma), in every energy bin of every listed perturbation.
+    All other filters on the tally bin the response as usual. Use
+    :func:`openmc.relative_sensitivity` to normalize it.
+
+    Parameters
+    ----------
+    sensitivities : iterable of openmc.Sensitivity
+        The perturbations
+    include_collision : bool
+        Whether the collision that makes the score counts. This has to be set
+        for photon heating with perturbed photon data, and only then.
+    filter_id : int
+        Unique identifier for the filter
+
+    Attributes
+    ----------
+    sensitivities : list of openmc.Sensitivity
+        The perturbations
+    bins : list of tuple
+        (nuclide, reaction, lower energy, upper energy) of each bin
+    num_bins : int
+        The number of filter bins
+
+    """
+
+    def __init__(self, sensitivities, include_collision=False, filter_id=None):
+        if isinstance(sensitivities, openmc.Sensitivity):
+            sensitivities = [sensitivities]
+        cv.check_iterable_type('sensitivities', sensitivities,
+                               openmc.Sensitivity)
+        self.sensitivities = list(sensitivities)
+        self.include_collision = include_collision
+        self.id = filter_id
+
+    def __eq__(self, other):
+        return (type(self) is type(other) and
+                self.include_collision == other.include_collision and
+                [s.id for s in self.sensitivities] ==
+                [s.id for s in other.sensitivities])
+
+    def __hash__(self):
+        return hash((type(self).__name__, self.include_collision,
+                     tuple(s.id for s in self.sensitivities)))
+
+    def __repr__(self):
+        ids = [s.id for s in self.sensitivities]
+        return (f'{type(self).__name__}\n\tSensitivities =\t{ids}\n'
+                f'\tID            =\t{self.id}\n')
+
+    @property
+    def bins(self):
+        return [(s.nuclide, s.reaction, lo, hi) for s in self.sensitivities
+                for lo, hi in zip(s.energy[:-1], s.energy[1:])]
+
+    @property
+    def num_bins(self):
+        return sum(len(s.energy) - 1 for s in self.sensitivities)
+
+    def can_merge(self, other):
+        return False
+
+    def to_xml_element(self):
+        element = ET.Element('filter')
+        element.set('id', str(self.id))
+        element.set('type', self.short_name.lower())
+        subelement = ET.SubElement(element, 'sensitivities')
+        subelement.text = ' '.join(str(s.id) for s in self.sensitivities)
+        if self.include_collision:
+            subelement = ET.SubElement(element, 'include_collision')
+            subelement.text = 'true'
+        return element
+
+    @classmethod
+    def from_xml_element(cls, elem, **kwargs):
+        ids = get_elem_list(elem, 'sensitivities', int)
+        return cls([kwargs['sensitivities'][i] for i in ids],
+                   get_text(elem, 'include_collision') in ('true', '1'),
+                   filter_id=int(get_text(elem, 'id')))
+
+    @classmethod
+    def from_hdf5(cls, group, **kwargs):
+        filter_id = int(group.name.split('/')[-1].lstrip('filter '))
+        return cls([kwargs['sensitivities'][i]
+                    for i in group['sensitivities'][()]],
+                   bool(group['include_collision'][()]), filter_id=filter_id)
+
+    def get_pandas_dataframe(self, data_size, stride, **kwargs):
+        nuclide, reaction, low, high = zip(*self.bins)
+        columns = {'perturbed nuclide': nuclide, 'perturbed reaction': reaction,
+                   'perturbed energy low [eV]': low,
+                   'perturbed energy high [eV]': high}
+        return pd.DataFrame({
+            name: _repeat_and_tile(np.array(values), stride, data_size)
+            for name, values in columns.items()})
 
 
 class EnergyoutFilter(EnergyFilter):

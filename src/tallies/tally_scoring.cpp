@@ -3528,11 +3528,8 @@ void score_collision_sensitivity_tally(Particle& p, int i_tally, int start_index
     if (score == 0.0) return;
     
     const auto& sens {model::tally_sens[tally.sens_]};
-    const auto cumulative_sensitivities = p.cumulative_sensitivities(tally.sens_);        
-    const auto reaction_sens = p.reaction_sens(tally.sens_);        
-    const auto inherit_sens = p.inherit_sens(tally.sens_);
-    const auto direct_sens = p.direct_sens(tally.sens_);
-    
+    const auto& cumulative_sensitivities = p.cumulative_sensitivities(tally.sens_);
+
     if (settings::run_mode == RunMode::EIGENVALUE) {
       
       #pragma omp atomic
@@ -3615,36 +3612,10 @@ void score_collision_sensitivity_tally(Particle& p, int i_tally, int start_index
       #pragma omp atomic
       tally.denominator_ += score*filter_weight;      
       
-      // sensitivity of neutron response to neutron data (fixed source neutron, not coupled n-p)
-      // if (p.type().is_neutron()) {
-      //   for (int idx = 0; idx < cumulative_sensitivities.size(); idx++){
-      //     #pragma omp atomic
-      //     tally.results_(idx, score_index, SensitivityTallyResult::VALUE) += cumulative_sensitivities[idx]*score*filter_weight; 
-      //   }      
-      //   // direct effect for reaction rate, heating              
-      // }
-      
-      // sensitivity of photon/electron/positron response to photon data in fixed source photon or coupled n-p
-      if (p.type().is_photon()) {
-        // if (!p.type().is_neutron()) {
-        for (int idx = 0; idx < reaction_sens.size(); idx++){
-          #pragma omp atomic
-          tally.results_(idx, score_index, SensitivityTallyResult::VALUE) += reaction_sens[idx]*score*filter_weight; 
-        }       
-      }      
-      
-      // for n-p coupled transport & sensitivity of photon/electron/positron response to neutron data       
-      // if (!p.type().is_neutron() && settings::photon_transport) {      
-      //   for (int idx = 0; idx < cumulative_sensitivities.size(); idx++){
-      //     #pragma omp atomic                                        
-      //     tally.results_(idx, score_index, SensitivityTallyResult::VALUE) += inherit_sens[idx]*score*filter_weight;                    
-      //   }                
-      //           
-      //   for (int idx = 0; idx < direct_sens.size(); idx++){
-      //     #pragma omp atomic                                        
-      //     tally.results_(idx, score_index, SensitivityTallyResult::VALUE) += direct_sens[idx]*score*filter_weight;                    
-      //   } 
-      // }            
+      for (int idx = 0; idx < cumulative_sensitivities.size(); idx++){
+        #pragma omp atomic
+        tally.results_(idx, score_index, SensitivityTallyResult::VALUE) += cumulative_sensitivities[idx]*score*filter_weight;
+      }
     }            
   }
 }

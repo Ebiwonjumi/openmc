@@ -226,7 +226,9 @@ class StatePoint:
 
             # Iterate over all Filters
             for group in filters_group.values():
-                new_filter = openmc.Filter.from_hdf5(group, meshes=self.meshes)
+                new_filter = openmc.Filter.from_hdf5(
+                    group, meshes=self.meshes,
+                    sensitivities=self.tally_sensitivities)
                 self._filters[new_filter.id] = new_filter
 
             self._filters_read = True
@@ -464,7 +466,8 @@ class StatePoint:
                         for filter_id in filter_ids:
                             filter_group = filters_group[f'filter {filter_id}']
                             new_filter = openmc.Filter.from_hdf5(
-                                filter_group, meshes=self.meshes)
+                                filter_group, meshes=self.meshes,
+                                sensitivities=self.tally_sensitivities)
                             tally.filters.append(new_filter)
 
                     # Read nuclide bins
@@ -533,6 +536,8 @@ class StatePoint:
                     if sens.variable == 'cross_section':
                         sens.nuclide = group['nuclide'][()].decode()
                         sens.reaction = group['reaction'][()].decode()
+                        sens.particle = group['particle'][()].decode()
+                        sens.energy = group['energy'][()]
                     elif sens.variable == 'multipole':                        
                         sens.nuclide = group['nuclide'][()].decode()
                     elif sens.variable == 'curve_fit':

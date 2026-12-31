@@ -163,6 +163,8 @@ extern "C" int openmc_statepoint_write(const char* filename, bool* write_source)
             data::nuclides[sens.sens_nuclide]->name_);
           write_dataset(sens_group, "reaction",
             reaction_name(sens.sens_reaction));
+          write_dataset(sens_group, "particle", sens.particle.str());
+          write_dataset(sens_group, "energy", sens.energy_bins_);
         } else if (sens.variable == SensitivityVariable::MULTIPOLE) {
           write_dataset(sens_group, "independent variable", "multipole");
           write_dataset(sens_group, "nuclide",

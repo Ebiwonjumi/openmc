@@ -10,13 +10,13 @@
 #include "openmc/tallies/tally.h"
 #include "openmc/xml_interface.h"
 #include "openmc/message_passing.h"
+#include "openmc/tallies/filter_energy.h"
 #include "openmc/tallies/filter_importance.h"
+#include "openmc/endf.h"
+#include "openmc/reaction.h"
 #include "openmc/photon.h"
 
 #include <fmt/core.h>
-#include "xtensor/xadapt.hpp"
-#include "xtensor/xbuilder.hpp" // for empty_like
-#include "xtensor/xview.hpp"
 
 template class std::vector<openmc::TallySensitivity>;
 
@@ -350,31 +350,52 @@ TallySensitivity::TallySensitivity(pugi::xml_node node)
       "sensitivity {} in any material.", nuclide_name, id));
   }
   
-  if (settings::photon_transport) {
-    std::string element_name = get_node_value(node, "element");
-    bool found = false;
-    for (auto i = 0; i < data::elements.size(); ++i) {
-      if (data::elements[i]->name_ == element_name) {
-        found = true;
-        sens_element = i;
-      }
-    }
-    if (!found) {
-      fatal_error(fmt::format("Could not find the element \"{}\" specified in "
-        "sensitivity {} in any material.", element_name, id));
-    }
+  // Which particle's data is perturbed. Photon data is stored by element, so a
+  // photon sensitivity is the given nuclide's share of its element.
+  if (check_for_node(node, "particle")) {
+    particle = ParticleType {get_node_value(node, "particle")};
+    if (!particle.is_neutron() && !particle.is_photon())
+      fatal_error("Sensitivities are only available for neutron and photon data");
+  } else if (check_for_node(node, "element")) {
+    // Older input named an element and left the perturbed data implicit
+    fatal_error(fmt::format("Sensitivity {} has an <element> but no "
+      "<particle>. Replace <element> with particle=\"neutron\" or "
+      "particle=\"photon\" to say whose data is perturbed.", id));
   }
 
   if (variable_str == "cross_section") {
     variable = SensitivityVariable::CROSS_SECTION;
 
-    // ADD LOGIC TO LOOK FOR ENERGY BINS OTHERWISE DEFAULT TO MAX AND MIN NEUTRON ENERGY
-    auto bins = get_node_array<double>(node, "energy");
-    this->set_bins(bins);
+    // The grid is either listed here or taken from an existing energy filter.
+    // The filter only supplies the grid: it does not have to be on any tally.
+    if (check_for_node(node, "energy_filter")) {
+      int filter_id = std::stoi(get_node_value(node, "energy_filter"));
+      auto it = model::filter_map.find(filter_id);
+      const EnergyFilter* ef = nullptr;
+      if (it != model::filter_map.end())
+        ef = dynamic_cast<const EnergyFilter*>(
+          model::tally_filters[it->second].get());
+      if (!ef)
+        fatal_error(fmt::format("Sensitivity {} refers to energy filter {}, "
+          "which does not exist or is not an energy filter.", id, filter_id));
+      this->set_bins(ef->bins());
+    } else {
+      auto bins = get_node_array<double>(node, "energy");
+      this->set_bins(bins);
+    }
 
     // ADD LOGIC TO SET THE SCORE TYPE
     auto reaction = get_node_value(node, "reaction");
     sens_reaction = reaction_tally_mt(reaction);
+
+    bool photon_reaction = sens_reaction == COHERENT ||
+      sens_reaction == INCOHERENT || sens_reaction == PHOTOELECTRIC ||
+      sens_reaction == PAIR_PROD;
+    bool any_particle = sens_reaction == SCORE_TOTAL ||
+      sens_reaction == SCORE_SCATTER || sens_reaction == SCORE_ABSORPTION;
+    if (!any_particle && photon_reaction != particle.is_photon())
+      fatal_error(fmt::format("Sensitivity {}: reaction \"{}\" does not belong "
+        "to {} data.", id, reaction, particle.str()));
 
   } else if (variable_str == "multipole") {
     variable = SensitivityVariable::MULTIPOLE;
@@ -401,9 +422,6 @@ TallySensitivity::TallySensitivity(pugi::xml_node node)
       variable_str, id));
   }
   
-  // sens_material = std::stoi(get_node_value(node, "material"));
-  // sens_cell = std::stoi(get_node_value(node, "cell"));
-
 }
 
 void
@@ -450,6 +468,10 @@ read_tally_sensitivities(pugi::xml_node node)
   // Make sure sensitivities were not requested for an MG run.
   if (!settings::run_CE && !model::tally_sens.empty())
     fatal_error("Sensitivities not supported in multi-group mode");
+
+  // Banked operators are owned by the thread that runs the whole history
+  if (settings::event_based && !model::tally_sens.empty())
+    fatal_error("Sensitivities not supported in event-based mode");
 }
 
 double get_nuclide_xs_sens(const Particle& p, int i_nuclide, int score_bin)
@@ -507,171 +529,170 @@ double get_nuclide_xs_sens(const Particle& p, int i_nuclide, int score_bin)
   return 0.0;
 }
 
-double get_photon_yield(int i_nuclide, const Particle& p, int score_bin) 
+int TallySensitivity::energy_bin(double E) const
 {
-  // 
-  const auto& micro {p.neutron_xs(i_nuclide)};  
-  double pyld = 0.0;  
-
-  const auto& nuc {*data::nuclides[i_nuclide]};
-  auto m = nuc.reaction_index_[score_bin];
-  if (m == C_NONE)
-    return 0.0;   
-    
-  // Evaluate neutron cross section
-  const auto& rx {*nuc.reactions_[m]};
-  double xs = rx.xs(micro);
-      
-  // if cross section is zero for this reaction, skip it
-  if (xs == 0.0)
-    return 0.0;
-  
-  // Loop through each reaction product type
-  for (int j = 0; j < rx.products_.size(); ++j) {
-    if (rx.products_[j].particle_.is_photon()) {
-      pyld += (*rx.products_[j].yield_)(p.E());
-    }
-  }
-  return pyld;
+  if (E < energy_bins_.front() || E > energy_bins_.back())
+    return C_NONE;
+  return lower_bound_index(energy_bins_.begin(), energy_bins_.end(), E);
 }
 
-void
-score_track_sensitivity(Particle& p, double distance)
+bool TallySensitivity::includes_reaction(int mt) const
+{
+  switch (sens_reaction) {
+  case SCORE_TOTAL:
+    return true;
+  case SCORE_SCATTER:
+    if (particle.is_photon())
+      return mt == COHERENT || mt == INCOHERENT;
+    return !is_disappearance(mt) && !is_fission(mt);
+  case SCORE_ABSORPTION:
+    if (particle.is_photon())
+      return mt != COHERENT && mt != INCOHERENT;
+    return is_disappearance(mt) || is_fission(mt);
+  case SCORE_FISSION:
+    return is_fission(mt);
+  case N_LEVEL:
+    return mt >= N_N1 && mt <= N_NC;
+  case PHOTOELECTRIC:
+    // Subshells are reported individually
+    return mt == PHOTOELECTRIC || (mt >= 534 && mt <= 572);
+  default:
+    return mt == sens_reaction;
+  }
+}
+
+double TallySensitivity::macro_xs(Particle& p) const
+{
+  if (p.type() != particle || p.material() == MATERIAL_VOID)
+    return 0.0;
+  const auto& mat {*model::materials[p.material()]};
+  auto j = mat.mat_nuclide_index_[sens_nuclide];
+  if (j == C_NONE)
+    return 0.0;
+  double atom_density = mat.atom_density(j, p.density_mult());
+
+  if (particle.is_photon()) {
+    const auto& micro {p.photon_xs(mat.element_[j])};
+    switch (sens_reaction) {
+    case SCORE_TOTAL:
+      return atom_density * micro.total;
+    case SCORE_SCATTER:
+      return atom_density * (micro.coherent + micro.incoherent);
+    case SCORE_ABSORPTION:
+      return atom_density * (micro.total - micro.coherent - micro.incoherent);
+    case COHERENT:
+      return atom_density * micro.coherent;
+    case INCOHERENT:
+      return atom_density * micro.incoherent;
+    case PHOTOELECTRIC:
+      return atom_density * micro.photoelectric;
+    case PAIR_PROD:
+      return atom_density * micro.pair_production;
+    default:
+      return 0.0;
+    }
+  }
+
+  const auto& micro {p.neutron_xs(sens_nuclide)};
+  switch (sens_reaction) {
+  case SCORE_TOTAL:
+    return atom_density * micro.total;
+  case SCORE_SCATTER:
+    return atom_density * (micro.total - micro.absorption);
+  case SCORE_ABSORPTION:
+    return atom_density * micro.absorption;
+  case SCORE_FISSION:
+    return atom_density * micro.fission;
+  case ELASTIC:
+    if (micro.elastic == CACHE_INVALID)
+      data::nuclides[sens_nuclide]->calculate_elastic_xs(p);
+    return atom_density * micro.elastic;
+  case N_LEVEL: {
+    double xs = 0.0;
+    for (int mt = N_N1; mt <= N_NC; ++mt)
+      xs += get_nuclide_xs_sens(p, sens_nuclide, mt);
+    return atom_density * xs;
+  }
+  default:
+    return atom_density * get_nuclide_xs_sens(p, sens_nuclide, sens_reaction);
+  }
+}
+
+void initialize_sensitivities(Particle& p)
+{
+  ParticleData::thread_penalty_bank.clear();
+  p.sens_children().clear();
+  if (model::active_tallies.empty())
+    return;
+  auto n = model::tally_sens.size();
+  p.cumulative_sensitivities().resize(n);
+  p.collision_sens_bin().resize(n);
+  for (int i = 0; i < n; ++i)
+    p.cumulative_sensitivities(i).resize(model::tally_sens[i].n_bins_);
+  p.initialize_cumulative_sensitivities();
+}
+
+void bank_sensitivities(Particle& p, SourceSite& site)
+{
+  if (model::tally_sens.empty() || model::active_tallies.empty())
+    return;
+
+  // Nothing is added to the operators during electron and positron transport, so
+  // their secondaries can share the entry that they inherited from themselves
+  if (!p.type().is_neutron() && !p.type().is_photon()) {
+    site.penalty_id = p.last_penalty_id();
+    return;
+  }
+
+  auto& bank = ParticleData::thread_penalty_bank;
+  bank.push_back(p.cumulative_sensitivities());
+  site.penalty_id = bank.size() - 1;
+
+  if (p.type().is_neutron() && !site.particle.is_neutron()) {
+    // Photons are produced with an expected weight before the neutron's own
+    // reaction is sampled, so what matters is the reaction that made the photon
+    for (int i = 0; i < model::tally_sens.size(); ++i) {
+      const auto& sens = model::tally_sens[i];
+      if (sens.variable != SensitivityVariable::CROSS_SECTION ||
+          !sens.particle.is_neutron() ||
+          sens.sens_nuclide != p.event_nuclide() ||
+          !sens.includes_reaction(p.photon_rx_mt()))
+        continue;
+      int bin = sens.energy_bin(p.E_last());
+      if (bin != C_NONE)
+        bank.back()[i][bin] += 1.0;
+    }
+  } else {
+    // Emerges from the sampled reaction: updated after the collision is scored
+    p.sens_children().push_back(site.penalty_id);
+  }
+}
+
+void score_track_sensitivity(Particle& p, double distance)
 {
   // A void material cannot be perturbed so it will not affect sensitivities.
-  if (p.material() == MATERIAL_VOID) return;
-  const Material& material {*model::materials[p.material()]};
+  if (p.material() == MATERIAL_VOID)
+    return;
 
   for (auto idx = 0; idx < model::tally_sens.size(); idx++) {
     const auto& sens = model::tally_sens[idx];
-    auto& cumulative_sensitivities = p.cumulative_sensitivities(idx);    
-    auto& reaction_sens = p.reaction_sens(idx);    
-    
-    double atom_density = 0.;
-    if (sens.sens_nuclide >= 0) {
-      auto j = model::materials[p.material()]->mat_nuclide_index_[sens.sens_nuclide];
-      if (j == C_NONE) continue;
-      atom_density = model::materials[p.material()]->atom_density_(j);
-    }
-        
+    if (p.type() != sens.particle)
+      continue;
+    auto& cumulative_sensitivities = p.cumulative_sensitivities(idx);
+
+    const auto& mat {*model::materials[p.material()]};
+    auto j = mat.mat_nuclide_index_[sens.sens_nuclide];
+    if (j == C_NONE)
+      continue;
+    double atom_density = mat.atom_density(j, p.density_mult());
+
     switch (sens.variable) {
 
-    case SensitivityVariable::CROSS_SECTION:
-    {
-
-      // Get the energy of the particle.
-      auto E = p.E();
-
-      // Get the correct cross section
-      double macro_xs;
-      switch (sens.sens_reaction) {
-      case SCORE_TOTAL:
-        if (sens.sens_nuclide >=0 || sens.sens_element >=0){
-          if (p.type().is_neutron()) {
-            macro_xs = p.neutron_xs(sens.sens_nuclide).total * atom_density;
-          } else if (p.type().is_photon()) {
-            macro_xs = p.photon_xs(sens.sens_element).total * atom_density;
-          }  
-        } else {
-            macro_xs = p.macro_xs().total;
-        }
-        break;
-      case SCORE_SCATTER:
-        if (sens.sens_nuclide >=0 || sens.sens_element >=0){
-          if (p.type().is_neutron()) {
-            macro_xs = (p.neutron_xs(sens.sens_nuclide).total 
-            - p.neutron_xs(sens.sens_nuclide).absorption) * atom_density;
-          } else {
-            macro_xs = (p.photon_xs(sens.sens_element).coherent 
-            + p.photon_xs(sens.sens_element).incoherent) * atom_density;
-          }
-        } else {
-          if (p.type().is_neutron()) {
-            macro_xs = p.macro_xs().total - p.macro_xs().absorption;
-          } else {
-            macro_xs = p.macro_xs().coherent + p.macro_xs().incoherent;
-          }  
-        }
-        break;
-      case ELASTIC:
-        if (sens.sens_nuclide >= 0 && p.type().is_neutron()) {
-            if (p.neutron_xs(sens.sens_nuclide).elastic == CACHE_INVALID)
-              data::nuclides[sens.sens_nuclide]->calculate_elastic_xs(p);
-            macro_xs = p.neutron_xs(sens.sens_nuclide).elastic * atom_density;
-          } 
-        break;
-      case SCORE_ABSORPTION: 
-        if (sens.sens_nuclide >=0 || sens.sens_element >=0){
-          if (p.type().is_neutron()) {
-            macro_xs = p.neutron_xs(sens.sens_nuclide).absorption * atom_density;
-          } else {
-            const auto& xs = p.photon_xs(sens.sens_element);
-            macro_xs = (xs.total - xs.coherent - xs.incoherent) * atom_density;
-          }
-        } else {
-          if (p.type().is_neutron()) {
-            macro_xs = p.macro_xs().absorption;
-          } else {
-            macro_xs = p.macro_xs().photoelectric + p.macro_xs().pair_production;
-          }
-        }
-        break;
-      case SCORE_FISSION:
-        if (p.macro_xs().absorption == 0) continue;
-
-        if (sens.sens_nuclide >= 0) {
-          macro_xs = p.neutron_xs(sens.sens_nuclide).fission * atom_density;
-        } else {
-          macro_xs = p.macro_xs().fission;
-        }
-        break;      
-      case N_LEVEL:
-        // for (auto i = N_N1; i < N_NC; ++i) {          
-        for (auto i = 51; i < 92; ++i) {          
-          macro_xs += get_nuclide_xs_sens(p, sens.sens_nuclide, i) * atom_density;
-        }        
-        break;
-      
-      case N_2N:    
-      case N_3N:    
-      case N_4N:        
-        if (sens.sens_nuclide >= 0 && p.type().is_neutron()) {
-          macro_xs = get_nuclide_xs_sens(p, sens.sens_nuclide, sens.sens_reaction) * atom_density;
-        }
-        break;      
-      
-      case COHERENT:
-      case INCOHERENT:
-      case PHOTOELECTRIC:
-      case PAIR_PROD:                  
-        if (!p.type().is_photon()) continue;
-        if (sens.sens_element >= 0) {
-          const auto& micro = p.photon_xs(sens.sens_element);
-          double xs = (sens.sens_reaction == COHERENT)        ? micro.coherent
-                      : (sens.sens_reaction == INCOHERENT)    ? micro.incoherent
-                      : (sens.sens_reaction == PHOTOELECTRIC) ? micro.photoelectric
-                                                     : micro.pair_production;
-          macro_xs = xs * atom_density;
-        } 
-        break;
-      default:
-        if (sens.sens_nuclide >= 0 && p.type().is_neutron()) {            
-          macro_xs = get_nuclide_xs_sens(p, sens.sens_nuclide, sens.sens_reaction) * atom_density;          
-        }
-        break;
-      }  
-      // Bin the contribution.
-      if (E >= sens.energy_bins_.front() && E <= sens.energy_bins_.back()) {
-        auto bin = lower_bound_index(sens.energy_bins_.begin(), sens.energy_bins_.end(), E);        
-        if (p.type().is_neutron()) {  
-          cumulative_sensitivities[bin] -= distance * macro_xs;
-        }
-        if (p.type().is_photon()) {  
-          reaction_sens[bin] -= distance * macro_xs;
-        }
-      }                
-    }
-    break;
+    case SensitivityVariable::CROSS_SECTION: {
+      int bin = sens.energy_bin(p.E());
+      if (bin != C_NONE)
+        cumulative_sensitivities[bin] -= distance * sens.macro_xs(p);
+    } break;
 
     case SensitivityVariable::MULTIPOLE:    
     {
@@ -718,6 +739,28 @@ score_track_sensitivity(Particle& p, double distance)
   }
 }
 
+void find_collision_sensitivity(Particle& p)
+{
+  auto& bins = p.collision_sens_bin();
+  std::fill(bins.begin(), bins.end(), C_NONE);
+  if (model::active_tallies.empty() || p.material() == MATERIAL_VOID)
+    return;
+
+  // An absorbed neutron never scores again, and the 1/Sigma_t in a collision
+  // estimator cancels the collision term, so only scattering contributes
+  if (p.type().is_neutron() && p.event() != TallyEvent::SCATTER)
+    return;
+
+  for (int idx = 0; idx < model::tally_sens.size(); ++idx) {
+    const auto& sens = model::tally_sens[idx];
+    if (sens.variable != SensitivityVariable::CROSS_SECTION ||
+        p.type() != sens.particle || p.event_nuclide() != sens.sens_nuclide ||
+        !sens.includes_reaction(p.event_mt()))
+      continue;
+    bins[idx] = sens.energy_bin(p.E_last());
+  }
+}
+
 void score_collision_sensitivity(Particle& p)
 {
   // A void material cannot be perturbed so it will not affect sensitivities.
@@ -726,122 +769,18 @@ void score_collision_sensitivity(Particle& p)
   // only scattering events effect the collision sensitivity
   if (p.event() != TallyEvent::SCATTER && p.type().is_neutron()) return;
 
-  const Material& material {*model::materials[p.material()]};
-  
   for (auto idx = 0; idx < model::tally_sens.size(); idx++) {
     const auto& sens = model::tally_sens[idx];
-    auto& cumulative_sensitivities = p.cumulative_sensitivities(idx);    
-    auto& reaction_sens = p.reaction_sens(idx);
-        
-    if (p.event_nuclide() != sens.sens_nuclide) continue;
-    // Find the index in this material for the sens_nuclide.
-    int i;
-    for (i = 0; i < material.nuclide_.size(); ++i)
-      if (material.nuclide_[i] == sens.sens_nuclide) break;
-    // Make sure we found the nuclide.
-    if (material.nuclide_[i] != sens.sens_nuclide) {
-      fatal_error(fmt::format(
-        "Could not find nuclide {} in material {} for tally sensitivity {}",
-        data::nuclides[sens.sens_nuclide]->name_, material.id_, sens.id));
-    }
-    if (p.type().is_photon()) {      
-      int i_element = material.element_[p.event_nuclide()];
-      if (i_element != sens.sens_element) continue;
-      // Find the index in this material for the sens_element.
-      int i;
-      for (i = 0; i < material.element_.size(); ++i)
-        if (material.element_[i] == sens.sens_element) break;
-      // Make sure we found the element.
-      if (material.element_[i] != sens.sens_element) {
-        fatal_error(fmt::format(
-          "Could not find element {} in material {} for tally sensitivity {}",
-          data::elements[sens.sens_element]->name_, material.id_, sens.id));
-      }
-    }        
-        
+    auto& cumulative_sensitivities = p.cumulative_sensitivities(idx);
+
+    if (p.type() != sens.particle || p.event_nuclide() != sens.sens_nuclide)
+      continue;
+
     switch (sens.variable) {
 
     case SensitivityVariable::CROSS_SECTION:
-    {
-
-      // Get the pre-collision energy of the particle.
-      double E = p.E_last();
-      
-      // Get the correct cross section
-      double score;
-      switch (sens.sens_reaction) {
-      case SCORE_TOTAL:
-        score = 1.0;
-        break;
-      case SCORE_SCATTER:
-        score = 1.0;
-        break;
-      case ELASTIC:
-        if (!p.type().is_neutron()) continue;
-        if (p.event_mt() != ELASTIC) continue; 
-        score = 1.0;        
-        break;
-      case SCORE_ABSORPTION: 
-        score = 0.0;
-        break;
-      case SCORE_FISSION:
-        score = 0.0;
-        break;
-      // reactions where the neutron is absorbed, no contribution to collision sensitivity
-      case N_T:
-      case N_XT:
-      case N_GAMMA:
-      case N_P:     
-      case N_A:
-      case N_D:
-      case N_3HE:
-        if (!p.type().is_neutron()) continue;
-        score = 0.0;
-        break;
-      case N_LEVEL:         
-        if ((p.event_mt() < 51 || p.event_mt() > 91) && p.event_mt() != REACTION_NONE) continue;
-        score = 1.0;        
-        break;
-      case N_2N:
-      case N_2NA: 
-      case N_3N: 
-      case N_3NA:
-      case N_4N:
-      case N_2NP:
-        if (!p.type().is_neutron()) continue;
-        if (p.event_mt() != sens.sens_reaction) continue; 
-        score = 1.0;            
-        break;
-      case COHERENT:
-      case INCOHERENT:
-      case PAIR_PROD:
-        if (!p.type().is_photon()) continue; 
-        if (p.event_mt() != sens.sens_reaction) continue;                
-        score = 1.0;
-        break;
-      case PHOTOELECTRIC:
-        if (!p.type().is_photon()) continue;  
-        if ((p.event_mt() < 534 || p.event_mt() > 572) && p.event_mt() !=REACTION_NONE) continue;
-        score = 1.0;        
-        break;
-      default:          
-        if (!p.type().is_neutron()) continue;
-        if (p.event_mt() != sens.sens_reaction) continue; 
-        score = 1.0; 
-        break;
-      }
-  
-      // Bin the contribution.
-      if (E >= sens.energy_bins_.front() && E <= sens.energy_bins_.back()) {
-        auto bin = lower_bound_index(sens.energy_bins_.begin(), sens.energy_bins_.end(), E);        
-        if (p.type().is_neutron()) {   
-          cumulative_sensitivities[bin] += score;
-        }
-        if (p.type().is_photon()) {  
-          reaction_sens[bin] += score;
-        }
-      }
-    }
+      if (p.collision_sens_bin()[idx] != C_NONE)
+        cumulative_sensitivities[p.collision_sens_bin()[idx]] += 1.0;
       break;
 
     case SensitivityVariable::MULTIPOLE:
@@ -890,210 +829,10 @@ void score_collision_sensitivity(Particle& p)
     }
   }
   
-   // update secondary neutron inherited parent neutron transport operator 
-  // to include update from score_collision_sensitivity
-  // sensitivity of neutron response (or photon response) to neutron data
-  if (p.type().is_neutron() && !p.produced_neutron_ids().empty()) {    
-    for (int pid : p.produced_neutron_ids()) {
-      auto& matrix = ParticleData::thread_penalty_bank[pid];      
-      for (int idx = 0; idx < model::tally_sens.size(); ++idx) {      
-        auto& cumulative_sensitivities = p.cumulative_sensitivities(idx);       
-        for (size_t i = 0; i < cumulative_sensitivities.size(); ++i) {  
-          matrix[idx][i] = cumulative_sensitivities[i];          
-        }
-      } 
-    }
-    p.clear_produced_neutron_ids();
-  }
-  
-  // sensitivity of photon response to photon data
-  // update analog secondary photon inherited parent photon transport operator 
-  // to include update from score_collision_sensitivity
-  if (!p.type().is_neutron() && !p.produced_photon_ids().empty()) {    
-    for (int pid : p.produced_photon_ids()) {
-      auto& matrix = ParticleData::thread_penalty_bank[pid];      
-      for (int idx = 0; idx < model::tally_sens.size(); ++idx) {      
-        auto& reaction_sens = p.reaction_sens(idx);       
-        for (size_t i = 0; i < reaction_sens.size(); ++i) {  
-          matrix[idx][i] = reaction_sens[i];          
-        }
-      } 
-    }
-    p.clear_produced_photon_ids();
-  }   
+  // Particles that emerged from this collision also carry its contribution
+  for (int id : p.sens_children())
+    ParticleData::thread_penalty_bank[id] = p.cumulative_sensitivities();
+  p.sens_children().clear();
 }
 
-
-void score_pprod_sensitivity(Particle& p) 
-{
-  // Void material cannot be perturbed, it will not affect sensitivities.
-  if (p.material() == MATERIAL_VOID) return;
-
-  if (!p.type().is_neutron()) return;
-  
-  const Material& material {*model::materials[p.material()]}; 
-
-  for (auto idx = 0; idx < model::tally_sens.size(); idx++) {
-    const auto& sens = model::tally_sens[idx];    
-    auto& pprod_sens = p.pprod_sens(idx);   
-    std::fill(pprod_sens.begin(), pprod_sens.end(), 0.0);
-    
-    if (p.event_nuclide() != sens.sens_nuclide) continue;
-    // Find the index in this material for the sens_nuclide.
-    int i;
-    for (i = 0; i < material.nuclide_.size(); ++i)
-      if (material.nuclide_[i] == sens.sens_nuclide) break;
-    // Make sure we found the nuclide.
-    if (material.nuclide_[i] != sens.sens_nuclide) {
-      fatal_error(fmt::format(
-        "Could not find nuclide {} in material {} for tally sensitivity {}",
-        data::nuclides[sens.sens_nuclide]->name_, material.id_, sens.id));
-    }    
-        
-    switch (sens.variable) {
-
-    case SensitivityVariable::CROSS_SECTION:
-    {
-
-      double E = p.E_last();
-      
-      // get photon production for each reaction type
-      
-      double score;
-      switch (sens.sens_reaction) {  
-      case SCORE_TOTAL:
-        score = 1.0;
-        break;
-        
-      case ELASTIC:
-        if (p.photon_rx_mt() != ELASTIC) continue;                 
-        score = 1.0;        
-        break; 
-        
-      case N_T:
-      case N_XT:
-      case N_GAMMA:
-      case N_P:     
-      case N_A:
-      case N_D:
-      case N_3HE:
-      case N_2N:
-      case N_3N:    
-      case N_4N:
-      case N_NA:
-      case N_NP: 
-        if (p.photon_rx_mt() != sens.sens_reaction) continue;                         
-        score = 1.0;       
-        break;      
-        
-      default:
-        if (p.photon_rx_mt() != sens.sens_reaction) continue;         
-        score = 1.0;        
-        break;
-      }
-      
-      // Bin the energy.
-      if (E >= sens.energy_bins_.front() && E <= sens.energy_bins_.back()) {
-        auto bin = lower_bound_index(sens.energy_bins_.begin(), sens.energy_bins_.end(), E);        
-        pprod_sens[bin] = score;        
-      }
-    }
-      break;
-    }
-  }
-}
-
-// void score_pprod_sensitivity(Particle& p) 
-// {
-//   // Void material cannot be perturbed, it will not affect sensitivities.
-//   if (p.material() == MATERIAL_VOID) return;
-// 
-//   if (!p.type().is_neutron()) return;
-//   
-//   const Material& material {*model::materials[p.material()]}; 
-// 
-//   for (auto idx = 0; idx < model::tally_sens.size(); idx++) {
-//     const auto& sens = model::tally_sens[idx];    
-//     auto& pprod_sens = p.pprod_sens(idx);   
-//     std::fill(pprod_sens.begin(), pprod_sens.end(), 0.0);
-//     
-//     if (p.event_nuclide() != sens.sens_nuclide) continue;
-//     // Find the index in this material for the sens_nuclide.
-//     int i;
-//     for (i = 0; i < material.nuclide_.size(); ++i)
-//       if (material.nuclide_[i] == sens.sens_nuclide) break;
-//     // Make sure we found the nuclide.
-//     if (material.nuclide_[i] != sens.sens_nuclide) {
-//       fatal_error(fmt::format(
-//         "Could not find nuclide {} in material {} for tally sensitivity {}",
-//         data::nuclides[sens.sens_nuclide]->name_, material.id_, sens.id));
-//     }    
-//         
-//     switch (sens.variable) {
-// 
-//     case SensitivityVariable::CROSS_SECTION:
-//     {
-// 
-//       double E = p.E_last();
-//       
-//       // get photon production for each reaction type
-//       
-//       double score;
-//       double pyld;          
-//       double rxn_xs;      
-//       double tmp1;
-//       
-//       switch (sens.sens_reaction) {  
-//       case SCORE_TOTAL:
-//         score = 1.0;
-//         break;
-//         
-//       case ELASTIC:
-//         // if (p.event_mt() != ELASTIC) continue;         
-//         pyld = get_photon_yield(sens.sens_nuclide, p, sens.sens_reaction);                          
-//         if (p.neutron_xs(sens.sens_nuclide).elastic == CACHE_INVALID)
-//           data::nuclides[sens.sens_nuclide]->calculate_elastic_xs(p);                 
-//         rxn_xs = p.neutron_xs(sens.sens_nuclide).elastic;  
-//         tmp1 = pyld/p.neutron_xs(sens.sens_nuclide).photon_prod;        
-//         score = rxn_xs*tmp1;        
-//         break; 
-//         
-//       case N_T:
-//       case N_XT:
-//       case N_GAMMA:
-//       case N_P:     
-//       case N_A:
-//       case N_D:
-//       case N_3HE:
-//       case N_2N:
-//       case N_3N:    
-//       case N_4N:
-//       case N_NA:
-//       case N_NP: 
-//         // if (p.event_mt() != sens.sens_reaction) continue;         
-//         pyld = get_photon_yield(sens.sens_nuclide, p, sens.sens_reaction);                                  
-//         rxn_xs = get_nuclide_xs_sens(p, sens.sens_nuclide, sens.sens_reaction);          
-//         tmp1 = pyld/p.neutron_xs(sens.sens_nuclide).photon_prod;        
-//         score = rxn_xs*tmp1;       
-//         break;      
-//         
-//       default:
-//         // if (p.event_mt() != sens.sens_reaction) continue; 
-//         pyld = get_photon_yield(sens.sens_nuclide, p, sens.sens_reaction); 
-//         rxn_xs = get_nuclide_xs_sens(p, sens.sens_nuclide, sens.sens_reaction);  
-//         tmp1 = pyld/p.neutron_xs(sens.sens_nuclide).photon_prod;
-//         score = rxn_xs*tmp1;        
-//         break;
-//       }
-//       
-//       // Bin the energy.
-//       if (E >= sens.energy_bins_.front() && E <= sens.energy_bins_.back()) {
-//         auto bin = lower_bound_index(sens.energy_bins_.begin(), sens.energy_bins_.end(), E);        
-//         pprod_sens[bin] = score;        
-//       }
-//     }
-//       break;
-//     }
-//   }
-// }
-}// namespace openmc
+} // namespace openmc

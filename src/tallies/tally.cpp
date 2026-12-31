@@ -18,6 +18,7 @@
 #include "openmc/simulation.h"
 #include "openmc/source.h"
 #include "openmc/tallies/derivative.h"
+#include "openmc/tallies/filter_sensitivity.h"
 #include "openmc/tallies/sensitivity.h"
 #include "openmc/tallies/filter.h"
 #include "openmc/tallies/filter_cell.h"
@@ -307,6 +308,39 @@ Tally::Tally(pugi::xml_node node)
             p.str()));
         }
       }
+    }
+  }
+
+  // Check that a sensitivity filter is used in a way that it supports
+  if (const auto* sf = this->get_filter<SensitivityFilter>()) {
+    if (deriv_ != C_NONE || check_for_node(node, "derivative"))
+      fatal_error(fmt::format("Tally {} cannot have both a derivative and a "
+                              "sensitivity filter.", id_));
+
+    if (type_ == TallyType::VOLUME && estimator_ == TallyEstimator::ANALOG)
+      fatal_error(fmt::format("The filters or scores on tally {} need an analog "
+        "estimator, which sensitivity filters do not support.", id_));
+
+    // A track-length score is only made halfway along its flight on average if
+    // the flight is scored in one piece
+    for (auto i_filt : filters_) {
+      auto t = model::tally_filters[i_filt]->type();
+      if ((t == FilterType::MESH || t == FilterType::MESH_MATERIAL ||
+            t == FilterType::TIME) &&
+          estimator_ == TallyEstimator::TRACKLENGTH)
+        estimator_ = TallyEstimator::COLLISION;
+    }
+
+    // Photon heating is scored from the sampled interaction itself
+    if (settings::photon_transport && sf->perturbs_photon_data()) {
+      bool heating = contains(scores_, static_cast<int>(HEATING));
+      if (heating && scores_.size() > 1)
+        fatal_error(fmt::format("Tally {}: heating must be the only score when "
+          "a sensitivity filter perturbs photon data.", id_));
+      if (heating != sf->include_collision())
+        fatal_error(fmt::format("Tally {}: set include_collision on the "
+          "sensitivity filter for photon heating, and only for photon heating.",
+          id_));
     }
   }
 
@@ -1046,15 +1080,27 @@ void read_tallies_xml(pugi::xml_node root)
   // Read data for tally derivatives
   read_tally_derivatives(root);
   
-  // Read data for tally sensitivities
-  read_tally_sensitivities(root);
-
   // ==========================================================================
   // READ FILTER DATA
 
   // Check for user filters and allocate
+  // Sensitivities may take their energy grid from a filter, and sensitivity
+  // filters refer to sensitivities, so sensitivity filters are read last
+  auto is_sens = [](pugi::xml_node n) {
+    return check_for_node(n, "type") &&
+           get_node_value(n, "type", true, true) == "sensitivity";
+  };
   for (auto node_filt : root.children("filter")) {
-    auto f = Filter::create(node_filt);
+    if (!is_sens(node_filt))
+      Filter::create(node_filt);
+  }
+
+  // Read data for tally sensitivities
+  read_tally_sensitivities(root);
+
+  for (auto node_filt : root.children("filter")) {
+    if (is_sens(node_filt))
+      Filter::create(node_filt);
   }
 
   // ==========================================================================

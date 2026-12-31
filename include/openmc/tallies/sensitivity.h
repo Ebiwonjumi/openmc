@@ -69,18 +69,26 @@ struct TallySensitivity {
 
   SensitivityVariable variable;  //!< Independent variable (like xs)
   int id;  //!< User-defined identifier
+  ParticleType particle {ParticleType::neutron()}; //!< Whose data is perturbed
   int sens_nuclide;     //!< Nuclide the sensitivity is calculated for
-  int sens_element;     //!< Element the sensitivity is calculated for
-  int sens_reaction;    //!< Need something to specify reaction, use ReactionType?
-  int sens_material;    //!< Material the sensitivity is calculated in
-  int sens_cell;        //!< Cell the sensitivity is calculated in
-  std::vector<double> energy_bins_; //!< Energy bins on which to tally the sensitivity
-  int n_bins_; //!< something to indicate the size of the vector
+  int sens_reaction;    //!< Reaction (MT number or score) that is perturbed
+  std::vector<double> energy_bins_; //!< Energy bins of the perturbation
+  int n_bins_; //!< Number of perturbation bins
 
   TallySensitivity() {}
   explicit TallySensitivity(pugi::xml_node node);
 
   void set_bins(span<const double> bins);
+
+  //! Energy bin of the perturbation, or C_NONE if E is outside of the grid
+  int energy_bin(double E) const;
+
+  //! Whether a sampled reaction is (part of) the perturbed reaction
+  bool includes_reaction(int mt) const;
+
+  //! Macroscopic cross section of the perturbed reaction at the particle's
+  //! current energy and material
+  double macro_xs(Particle& p) const;
 };
 
 //==============================================================================
@@ -90,29 +98,28 @@ struct TallySensitivity {
 //! Read tally sensitivities from a tallies.xml file
 void read_tally_sensitivities(pugi::xml_node node);
 
-//! Scale the given score by its logarithmic derivative
+//! Size a particle's sensitivity operators at the start of a history and empty
+//! the bank that hands them to secondaries.
+void initialize_sensitivities(Particle& p);
 
-//void
-//apply_sensitivity_to_score(const Particle* p, int i_tally, int i_nuclide,
-//  double atom_density, int score_bin, double& score);
-
-//! Adjust diff tally flux derivatives for a particle scattering event. 
-//
-//! Note that this subroutine will be called after absorption events in
-//! addition to scattering events, but any flux derivatives scored after an
-//! absorption will never be tallied.  The paricle will be killed before any
-//! further tallies are scored.
-//
-//! \param p The particle being tracked
-void score_collision_sensitivity(Particle& p);
-
-//! Adjust diff tally flux derivatives for a particle tracking event.
+//! Add the transport operator term, -Sigma_x * distance, for a flight.
 //
 //! \param p The particle being tracked
 //! \param distance The distance in [cm] traveled by the particle
 void score_track_sensitivity(Particle& p, double distance);
 
-void score_pprod_sensitivity(Particle& p);
+//! Find the perturbations that the current collision contributes to. This has to
+//! be called after the collision is sampled and before any tally is scored.
+void find_collision_sensitivity(Particle& p);
+
+//! Add the current collision's contribution to the sensitivity operators, and
+//! pass the updated operators on to particles that emerged from the collision.
+//! This has to be called after collision and analog tallies are scored.
+void score_collision_sensitivity(Particle& p);
+
+//! Save a copy of the parent's operators for a secondary particle, adding the
+//! photon production term if a neutron produced a photon.
+void bank_sensitivities(Particle& p, SourceSite& site);
 
 } // namespace openmc
 
