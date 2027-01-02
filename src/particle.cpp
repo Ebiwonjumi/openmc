@@ -105,6 +105,7 @@ bool Particle::create_secondary(
     bank.E_parent = this->E(); 
   }
   bank.time = time();
+  bank.parent_nuclide = parent_nuclide();
   bank_second_E() += bank.E;
   
   // The secondary inherits its parent's sensitivity operators
@@ -122,6 +123,7 @@ void Particle::split(double wgt)
   bank.u = u();
   bank.E = settings::run_CE ? E() : g();
   bank.time = time();
+  bank.parent_nuclide = parent_nuclide();
 
   // Convert signed index to a signed surface ID
   if (surface() == SURFACE_NONE) {
